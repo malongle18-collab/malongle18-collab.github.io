@@ -1635,6 +1635,7 @@ dialog p { line-height: 1.55; text-wrap: pretty; }
       corners: [],
       deeds: [],
       life: null,
+      warehouses: {},
       dead: false,
       epitaph: "",
       attrs: null,
@@ -1952,6 +1953,207 @@ dialog p { line-height: 1.55; text-wrap: pretty; }
     firm.suspended = true;
     return ["\u865F\u898F\u672A\u8DB3\uFF0C\u672C\u865F\u66AB\u505C\u9060\u9694\u8CB7\u8CE3\u3002"];
   }
+  var WAREHOUSES = [
+    { id: "crude", name: "\u964B\u5009", cap: 16, fee: 24, rent: 2 },
+    { id: "stack", name: "\u8CA8\u68E7", cap: 40, fee: 56, rent: 4 },
+    { id: "hall", name: "\u5009\u5ED2", cap: 80, fee: 100, rent: 7 },
+    { id: "great", name: "\u5927\u5ED2", cap: 160, fee: 180, rent: 12 }
+  ];
+  function heldInCity(state2, cityId, goodId) {
+    const packed = state2.cityId === cityId ? state2.inventory?.[goodId] || 0 : 0;
+    return packed + (state2.warehouses?.[cityId]?.goods?.[goodId] || 0);
+  }
+  function warehouseUsed(house) {
+    let used = 0;
+    for (const [id, qty] of Object.entries(house?.goods || {})) {
+      used += (qty || 0) * (goodById(id)?.weight || 1);
+    }
+    return used;
+  }
+  function canTouchWarehouse(state2, cityId, deskId = "") {
+    if (!cityById(cityId) || state2.dead) return false;
+    if (state2.cityId === cityId) return true;
+    if (deskId !== cityId || !state2.firm || state2.firm.suspended) return false;
+    return state2.firm.homeId === cityId || (state2.firm.branches || []).includes(cityId);
+  }
+  function peelTracked(basis, basisQty, id, qty) {
+    const tracked = basisQty?.[id] || 0;
+    const known = Math.min(Math.max(0, qty), tracked);
+    const paid = tracked > 0 ? Math.round((basis?.[id] || 0) * known / tracked) : 0;
+    if (known > 0) {
+      const left = tracked - known;
+      if (left <= 0) {
+        delete basis[id];
+        delete basisQty[id];
+      } else {
+        basis[id] = Math.max(0, (basis[id] || 0) - paid);
+        basisQty[id] = left;
+      }
+    }
+    return { paid, known };
+  }
+  function stashTracked(basis, basisQty, id, paid, known) {
+    if (known <= 0) return;
+    basis[id] = (basis[id] || 0) + paid;
+    basisQty[id] = (basisQty[id] || 0) + known;
+  }
+  function rentWarehouse(state2, cityId, tier = 0) {
+    if (state2.dead) return { ok: false, reason: "\u6B64\u751F\u5DF2\u76E1", state: state2 };
+    if (!cityById(cityId) || !WAREHOUSES[tier]) return { ok: false, reason: "\u6C92\u6709\u9019\u5EA7\u5009", state: state2 };
+    if (!canTouchWarehouse(state2, cityId)) return { ok: false, reason: "\u9808\u8EAB\u5728\u8A72\u57CE\u624D\u80FD\u79DF\u5009", state: state2 };
+    const nextTier = WAREHOUSES[tier];
+    const current = state2.warehouses?.[cityId];
+    if (current?.sealed) return { ok: false, reason: "\u5009\u5EAB\u5C01\u9589\uFF0C\u9808\u5148\u88DC\u5009\u79DF", state: state2 };
+    let cost = nextTier.fee;
+    if (current) {
+      const now = WAREHOUSES[current.tier];
+      if (tier < current.tier) {
+        if (warehouseUsed(current) > nextTier.cap) return { ok: false, reason: "\u5B58\u8CA8\u8D85\u51FA\u8F03\u5C0F\u5009\u5EAB", state: state2 };
+        cost = 0;
+      } else if (tier === current.tier) {
+        return { ok: false, reason: "\u5DF2\u662F\u9019\u7D1A\u5009\u5EAB", state: state2 };
+      } else {
+        cost = nextTier.fee - now.fee;
+      }
+    }
+    if (state2.silver < cost) return { ok: false, reason: "\u9280\u5169\u4E0D\u8DB3", state: state2 };
+    const next = clone(state2);
+    next.warehouses ||= {};
+    next.silver -= cost;
+    const house = next.warehouses[cityId] || { tier, sealed: false, arrears: 0, goods: {}, basis: {}, basisQty: {} };
+    house.tier = tier;
+    next.warehouses[cityId] = house;
+    next.lastMessage = current ? `${cityById(cityId).name}\u5009\u5EAB\u6539\u70BA${nextTier.name}\uFF0C\u652F\u4ED8 ${cost} \u5169\u3002` : `\u5728${cityById(cityId).name}\u79DF\u4E0B${nextTier.name}\uFF0C\u5165\u79DF ${cost} \u5169\u3002`;
+    return { ok: true, state: next, cost };
+  }
+  function payWarehouse(state2, cityId) {
+    const house = state2.warehouses?.[cityId];
+    if (!house) return { ok: false, reason: "\u9019\u57CE\u6C92\u6709\u79DF\u5009", state: state2 };
+    if (!house.sealed && !(house.arrears > 0)) return { ok: false, reason: "\u6C92\u6709\u6B20\u79DF", state: state2 };
+    if (!canTouchWarehouse(state2, cityId)) return { ok: false, reason: "\u9808\u8EAB\u5728\u8A72\u57CE\u624D\u80FD\u88DC\u79DF", state: state2 };
+    const due = house.arrears || WAREHOUSES[house.tier].rent;
+    if (state2.silver < due) return { ok: false, reason: "\u9280\u5169\u4E0D\u8DB3", state: state2 };
+    const next = clone(state2);
+    next.silver -= due;
+    next.warehouses[cityId].arrears = 0;
+    next.warehouses[cityId].sealed = false;
+    next.lastMessage = `\u88DC\u7E73${cityById(cityId).name}\u5009\u79DF ${due} \u5169\uFF0C\u5009\u5EAB\u91CD\u958B\u3002`;
+    return { ok: true, state: next };
+  }
+  function cancelWarehouse(state2, cityId) {
+    const house = state2.warehouses?.[cityId];
+    if (!house) return { ok: false, reason: "\u9019\u57CE\u6C92\u6709\u79DF\u5009", state: state2 };
+    if (house.sealed || house.arrears > 0) return { ok: false, reason: "\u6B20\u79DF\u672A\u6E05\uFF0C\u4E0D\u80FD\u9000\u79DF", state: state2 };
+    if (warehouseUsed(house) > 0) return { ok: false, reason: "\u5009\u5EAB\u672A\u7A7A\uFF0C\u4E0D\u80FD\u9000\u79DF", state: state2 };
+    if (!canTouchWarehouse(state2, cityId)) return { ok: false, reason: "\u9808\u8EAB\u5728\u8A72\u57CE\u624D\u80FD\u9000\u79DF", state: state2 };
+    const next = clone(state2);
+    delete next.warehouses[cityId];
+    next.lastMessage = `\u9000\u6389${cityById(cityId).name}\u7684\u5009\u5EAB\u3002`;
+    return { ok: true, state: next };
+  }
+  function depositWarehouse(state2, cityId, goodId, qty, deskId = "") {
+    if (!canTouchWarehouse(state2, cityId, deskId)) return { ok: false, reason: "\u9808\u5728\u5009\u57CE\uFF0C\u6216\u5DF2\u958B\u8A72\u57CE\u9060\u9694", state: state2 };
+    const house = state2.warehouses?.[cityId];
+    if (!house) return { ok: false, reason: "\u9019\u57CE\u6C92\u6709\u79DF\u5009", state: state2 };
+    if (house.sealed) return { ok: false, reason: "\u5009\u5EAB\u5C01\u9589\uFF0C\u9808\u5148\u88DC\u5009\u79DF", state: state2 };
+    const good = goodById(goodId);
+    if (!good || !Number.isInteger(qty) || qty < 1) return { ok: false, reason: "\u6C92\u6709\u9019\u9805\u8CA8\u7269", state: state2 };
+    if ((state2.inventory?.[goodId] || 0) < qty) return { ok: false, reason: "\u884C\u56CA\u6C92\u6709\u9019\u9805\u8CA8\u7269", state: state2 };
+    const room = WAREHOUSES[house.tier].cap - warehouseUsed(house);
+    if (good.weight * qty > room) return { ok: false, reason: "\u5009\u5EAB\u5DF2\u6EFF", state: state2 };
+    const next = clone(state2);
+    const moved = peelTracked(next.basis, next.basisQty, goodId, qty);
+    addItem(next, goodId, -qty);
+    const bin = next.warehouses[cityId];
+    bin.goods[goodId] = (bin.goods[goodId] || 0) + qty;
+    stashTracked(bin.basis, bin.basisQty, goodId, moved.paid, moved.known);
+    next.lastMessage = `\u5B58\u5165${cityById(cityId).name}${WAREHOUSES[bin.tier].name}\uFF1A${good.name} ${qty}\u3002`;
+    return { ok: true, state: next };
+  }
+  function withdrawWarehouse(state2, cityId, goodId, qty, deskId = "") {
+    if (!canTouchWarehouse(state2, cityId, deskId)) return { ok: false, reason: "\u9808\u5728\u5009\u57CE\uFF0C\u6216\u5DF2\u958B\u8A72\u57CE\u9060\u9694", state: state2 };
+    const house = state2.warehouses?.[cityId];
+    if (!house) return { ok: false, reason: "\u9019\u57CE\u6C92\u6709\u79DF\u5009", state: state2 };
+    if (house.sealed) return { ok: false, reason: "\u5009\u5EAB\u5C01\u9589\uFF0C\u9808\u5148\u88DC\u5009\u79DF", state: state2 };
+    const good = goodById(goodId);
+    if (!good || !Number.isInteger(qty) || qty < 1) return { ok: false, reason: "\u6C92\u6709\u9019\u9805\u8CA8\u7269", state: state2 };
+    if ((house.goods?.[goodId] || 0) < qty) return { ok: false, reason: "\u5009\u5EAB\u6C92\u6709\u9019\u9805\u8CA8\u7269", state: state2 };
+    if (carryUsed(state2) + good.weight * qty > capacityOf(state2)) return { ok: false, reason: "\u884C\u56CA\u5DF2\u6EFF", state: state2 };
+    const next = clone(state2);
+    const bin = next.warehouses[cityId];
+    const moved = peelTracked(bin.basis, bin.basisQty, goodId, qty);
+    bin.goods[goodId] -= qty;
+    if (bin.goods[goodId] <= 0) delete bin.goods[goodId];
+    addItem(next, goodId, qty);
+    stashTracked(next.basis, next.basisQty, goodId, moved.paid, moved.known);
+    next.lastMessage = `\u5F9E${cityById(cityId).name}\u5009\u5EAB\u53D6\u51FA${good.name} ${qty}\u3002`;
+    return { ok: true, state: next };
+  }
+  function sellWarehouseGoods(state2, cityId, house, gap) {
+    const ids = Object.keys(house.goods || {}).filter((id) => house.goods[id] > 0 && goodById(id));
+    ids.sort((a, b) => quote({ ...state2, cityId }, a).bid - quote({ ...state2, cityId }, b).bid);
+    let raised = 0;
+    const here = state2.cityId;
+    for (const id of ids) {
+      while ((house.goods[id] || 0) > 0 && raised < gap) {
+        const bid = quote({ ...state2, cityId }, id).bid;
+        peelTracked(house.basis, house.basisQty, id, 1);
+        house.goods[id] -= 1;
+        if (house.goods[id] <= 0) delete house.goods[id];
+        state2.silver += bid;
+        state2.cityId = cityId;
+        state2.stock[cityId][id] = Math.min(80, (state2.stock[cityId][id] || 0) + 1);
+        state2.sold ||= {};
+        state2.sold[cityById(cityId).regionId] ||= {};
+        state2.sold[cityById(cityId).regionId][id] = (state2.sold[cityById(cityId).regionId][id] || 0) + 1;
+        raised += bid;
+      }
+    }
+    state2.cityId = here;
+    return raised;
+  }
+  function settleWarehouses(next) {
+    if (!next.warehouses || next.day <= 1 || next.day % 4 !== 0) return [];
+    const notes = [];
+    for (const [cityId, house] of Object.entries(next.warehouses)) {
+      const tier = WAREHOUSES[house.tier];
+      if (!tier) continue;
+      const city2 = cityById(cityId).name;
+      const due = tier.rent;
+      if (!house.sealed && !(house.arrears > 0)) {
+        if (next.silver >= due) {
+          next.silver -= due;
+          notes.push(`${city2}\u5009\u79DF ${due} \u5169\u3002`);
+        } else {
+          house.sealed = true;
+          house.arrears = due;
+          notes.push(`${city2}\u5009\u79DF\u672A\u7E73\uFF0C\u5009\u5EAB\u5C01\u9589\u3002`);
+        }
+        continue;
+      }
+      const owed = (house.arrears || 0) + due;
+      if (next.silver >= owed) {
+        next.silver -= owed;
+        house.arrears = 0;
+        house.sealed = false;
+        notes.push(`\u88DC\u7E73${city2}\u5009\u79DF ${owed} \u5169\uFF0C\u5009\u5EAB\u91CD\u958B\u3002`);
+        continue;
+      }
+      sellWarehouseGoods(next, cityId, house, owed - next.silver);
+      if (next.silver >= owed) {
+        next.silver -= owed;
+        house.arrears = 0;
+        house.sealed = false;
+        notes.push(`${city2}\u5009\u4E3B\u8B8A\u8CE3\u5B58\u8CA8\u62B5\u79DF ${owed} \u5169\uFF0C\u5009\u5EAB\u91CD\u958B\u3002`);
+      } else {
+        house.arrears = owed - next.silver;
+        next.silver = 0;
+        house.sealed = true;
+        notes.push(`${city2}\u5B58\u8CA8\u4E0D\u8DB3\u4EE5\u62B5\u5009\u79DF\uFF0C\u5009\u5EAB\u4ECD\u7136\u5C01\u9589\u3002`);
+      }
+    }
+    return notes;
+  }
   function settleObligations(next) {
     const birth = next.birth;
     const notes = [];
@@ -1980,6 +2182,7 @@ dialog p { line-height: 1.55; text-wrap: pretty; }
       }
     }
     notes.push(...settleFirm(next));
+    notes.push(...settleWarehouses(next));
     return notes;
   }
   var JOBS = [
@@ -2143,7 +2346,7 @@ dialog p { line-height: 1.55; text-wrap: pretty; }
     const regionId = cityById(cityId).regionId;
     for (const good of GOODS) {
       const stock = state2.stock?.[cityId]?.[good.id] || 0;
-      const held = state2.inventory?.[good.id] || 0;
+      const held = heldInCity(state2, cityId, good.id);
       const tight = stock <= 2 && held >= CORNER_HOLD;
       let corner = state2.corners.find((item) => item.cityId === cityId && item.goodId === good.id);
       if (!tight) {
@@ -2168,7 +2371,7 @@ dialog p { line-height: 1.55; text-wrap: pretty; }
     for (const corner of state2.corners) {
       if (corner.done || !corner.active || corner.cityId !== state2.cityId) continue;
       const stock = state2.stock?.[state2.cityId]?.[corner.goodId] || 0;
-      const held = state2.inventory?.[corner.goodId] || 0;
+      const held = heldInCity(state2, state2.cityId, corner.goodId);
       if (stock > 2 || held < CORNER_HOLD) {
         corner.active = false;
         continue;
@@ -3360,6 +3563,7 @@ dialog p { line-height: 1.55; text-wrap: pretty; }
       dead: Boolean(state2.dead),
       epitaph: state2.epitaph || "",
       firm: state2.firm || null,
+      warehouses: state2.warehouses || {},
       points: state2.points || 0,
       deals: state2.deals || 0,
       seenRegions: state2.seenRegions || {},
@@ -3432,6 +3636,37 @@ dialog p { line-height: 1.55; text-wrap: pretty; }
     }
     return out;
   }
+  function cleanWarehouses(raw) {
+    const out = {};
+    if (!raw || typeof raw !== "object") return out;
+    for (const [cityId, house] of Object.entries(raw)) {
+      if (!cityById(cityId) || !house || typeof house !== "object") continue;
+      const tier = Math.max(0, Math.min(WAREHOUSES.length - 1, Math.round(Number(house.tier) || 0)));
+      const goods = {};
+      for (const [id, qty] of Object.entries(house.goods || {})) {
+        const count = Math.round(Number(qty) || 0);
+        if (!goodById(id) || count < 1) continue;
+        goods[id] = count;
+      }
+      const basis = {};
+      const basisQty = {};
+      for (const id of Object.keys(goods)) {
+        const known = Math.min(goods[id], Math.round(Number(house.basisQty?.[id]) || 0));
+        if (known < 1) continue;
+        basisQty[id] = known;
+        basis[id] = Math.max(0, Math.round(Number(house.basis?.[id]) || 0));
+      }
+      out[cityId] = {
+        tier,
+        sealed: Boolean(house.sealed),
+        arrears: Math.max(0, Math.round(Number(house.arrears) || 0)),
+        goods,
+        basis,
+        basisQty
+      };
+    }
+    return out;
+  }
   function cleanFirm(raw) {
     if (!raw || typeof raw !== "object") return null;
     if (!cityById(raw.homeId)) return null;
@@ -3498,6 +3733,7 @@ dialog p { line-height: 1.55; text-wrap: pretty; }
       dead: Boolean(raw.dead),
       epitaph: raw.epitaph || "",
       firm: cleanFirm(raw.firm),
+      warehouses: cleanWarehouses(raw.warehouses),
       points: Math.max(0, raw.points || 0),
       deals: Math.max(0, raw.deals || 0),
       seenRegions: { ...raw.seenRegions || {} },
@@ -3770,6 +4006,20 @@ dialog p { line-height: 1.55; text-wrap: pretty; }
     }).join("");
     return `<section class="orders" aria-label="\u5546\u884C\u6025\u55AE"><h2 class="section-head">\u5546\u884C\u6025\u55AE</h2><ul class="city-list">${rows}</ul></section>`;
   }
+  function activeWarehouseCity() {
+    if (ui.desk) return canTouchWarehouse(state, ui.desk, ui.desk) ? ui.desk : "";
+    return canTouchWarehouse(state, state.cityId) ? state.cityId : "";
+  }
+  function warehouseButtons(goodId) {
+    const cityId = activeWarehouseCity();
+    const house = state.warehouses?.[cityId];
+    if (!house) return "";
+    const desk = ui.desk === cityId ? cityId : "";
+    const stored = house.goods?.[goodId] || 0;
+    const seal = house.sealed ? `aria-disabled="true" data-reason="\u5009\u5EAB\u5C01\u9589\uFF0C\u9808\u5148\u88DC\u5009\u79DF"` : "";
+    const empty = !stored && !house.sealed ? `aria-disabled="true" data-reason="\u5009\u5EAB\u6C92\u6709\u9019\u9805\u8CA8\u7269"` : "";
+    return `<button type="button" class="ghost" data-act="deposit" data-id="${goodId}" data-city="${cityId}" data-desk="${desk}" ${seal}>\u5165\u5009</button><button type="button" class="ghost" data-act="withdraw" data-id="${goodId}" data-city="${cityId}" data-desk="${desk}" ${seal || empty}>\u51FA\u5009</button>`;
+  }
   function deskPrice(goodId) {
     if (!ui.desk) return null;
     return firmBoard(state, ui.desk, goodId);
@@ -3801,6 +4051,7 @@ dialog p { line-height: 1.55; text-wrap: pretty; }
         ${tradeButton(actBuy, g.id, "max", "\u8CB7\u6EFF", room < 1, buyWhy || "\u8CB7\u4E0D\u5230")}
         ${tradeButton(actSell, g.id, 1, "\u8CE31", owned < 1, "\u884C\u56CA\u6C92\u6709\u9019\u9805\u8CA8\u7269")}
         ${tradeButton(actSell, g.id, "max", "\u5168\u8CE3", owned < 1, "\u884C\u56CA\u6C92\u6709\u9019\u9805\u8CA8\u7269")}
+        ${warehouseButtons(g.id)}
       </div>` : ""}
     </li>`;
     }).join("");
@@ -3852,7 +4103,7 @@ dialog p { line-height: 1.55; text-wrap: pretty; }
     const cities = focus.cities.map((city2) => {
       const go = city2.plan?.link === "direct" || city2.plan?.link === "gateway";
       return `<li class="city-row">
-      <div><span class="city-name">${esc(city2.name)}</span><p class="fare">${esc(linkLabel(city2.plan))}</p><p>${esc(city2.line)}</p></div>
+      <div><span class="city-name">${esc(city2.name)}</span><p class="fare">${esc(linkLabel(city2.plan))}</p>${warehouseMark(city2.id)}<p>${esc(city2.line)}</p></div>
       <span class="hold-actions">
         ${go ? `<button type="button" class="city-go" data-act="ask-travel" data-id="${city2.id}">\u555F\u7A0B</button>` : `<button type="button" class="city-go" data-act="map-blocked" data-id="${city2.id}" aria-disabled="true" data-reason="${esc(linkLabel(city2.plan))}">${city2.plan?.link === "here" ? "\u73FE\u5728" : "\u672A\u76F4\u901A"}</button>`}
         ${firmCityButton(city2.id)}
@@ -3868,6 +4119,12 @@ dialog p { line-height: 1.55; text-wrap: pretty; }
     <ul class="city-list">${direct}</ul>
     <p class="empty day-guide">${esc(DAY_GUIDE)}</p>`;
     return marketFrame("map", streetForWeather(), body);
+  }
+  function warehouseMark(cityId) {
+    const house = state.warehouses?.[cityId];
+    if (!house) return "";
+    const tier = WAREHOUSES[house.tier];
+    return `<p class="fare">\u5009 ${warehouseUsed(house)}/${tier.cap}</p>`;
   }
   function firmCityButton(cityId) {
     const firm = state.firm;
@@ -4011,6 +4268,7 @@ dialog p { line-height: 1.55; text-wrap: pretty; }
     </div>
     <p class="empty">\u9032\u5EA6\u5DF2\u81EA\u52D5\u4FDD\u5B58\u65BC\u672C\u6A5F\u3002</p>
     ${firmBlock()}
+    ${warehouseBlock()}
     ${goalBlock()}
     ${workBlock()}
     <p class="empty">
@@ -4038,6 +4296,31 @@ dialog p { line-height: 1.55; text-wrap: pretty; }
       <button type="button" class="text-btn" data-act="dismiss" ${state.porters || 0 ? "" : 'aria-disabled="true" data-reason="\u6C92\u6709\u8173\u592B"'}>\u89E3\u6563\u8173\u592B</button>
     </p>`;
     return marketFrame("person", streetForWeather(), body, { street: false, short: true });
+  }
+  function warehouseBlock() {
+    const here = state.cityId;
+    const house = state.warehouses?.[here];
+    const list = Object.entries(state.warehouses || {}).map(([cityId, bin]) => {
+      const tier = WAREHOUSES[bin.tier];
+      const flag = bin.sealed ? " \xB7 \u5C01\u9589" : "";
+      return `<li class="craft-row"><div><span class="city-name">${esc(cityById(cityId).name)} \xB7 ${esc(tier.name)}</span><p>\u5009 ${warehouseUsed(bin)}/${tier.cap} \xB7 \u5009\u79DF ${tier.rent} \u5169${flag}</p></div></li>`;
+    }).join("");
+    let actions = "";
+    if (!house) {
+      const tier = WAREHOUSES[0];
+      actions = `<p class="empty"><button type="button" class="craft-go" data-act="rent-warehouse" data-tier="0" ${state.silver >= tier.fee ? "" : 'aria-disabled="true" data-reason="\u9280\u5169\u4E0D\u8DB3"'}>\u79DF${tier.name} ${tier.fee} \u5169</button></p>`;
+    } else if (house.sealed) {
+      actions = `<p class="empty"><button type="button" class="craft-go" data-act="pay-warehouse" ${state.silver >= house.arrears ? "" : 'aria-disabled="true" data-reason="\u9280\u5169\u4E0D\u8DB3"'}>\u88DC\u5009\u79DF ${house.arrears} \u5169</button></p>`;
+    } else {
+      const next = WAREHOUSES[house.tier + 1];
+      const upgrade = next ? `<button type="button" class="craft-go" data-act="rent-warehouse" data-tier="${house.tier + 1}" ${state.silver >= next.fee - WAREHOUSES[house.tier].fee ? "" : 'aria-disabled="true" data-reason="\u9280\u5169\u4E0D\u8DB3"'}>\u5347\u70BA${next.name} ${next.fee - WAREHOUSES[house.tier].fee} \u5169</button>` : "";
+      const empty = warehouseUsed(house) === 0;
+      actions = `<p class="empty">${upgrade}<button type="button" class="text-btn" data-act="cancel-warehouse" ${empty ? "" : 'aria-disabled="true" data-reason="\u5009\u5EAB\u672A\u7A7A\uFF0C\u4E0D\u80FD\u9000\u79DF"'}>\u9000\u79DF</button></p>`;
+    }
+    return `<h2 class="section-head">\u5009\u5EAB</h2>
+    <p class="empty">\u53EA\u53EF\u5728\u8173\u4E0B\u9019\u57CE\u79DF\u5009\u3002\u5165\u5009\u7684\u8CA8\u4E0D\u8A08\u884C\u56CA\u3002\u6BCF\u56DB\u65E5\u6536\u5009\u79DF\uFF0C\u6108\u5927\u6108\u8CB4\u3002</p>
+    ${list ? `<ul class="craft-list">${list}</ul>` : `<p class="empty">\u5C1A\u672A\u79DF\u5009\u3002</p>`}
+    ${actions}`;
   }
   function firmBlock() {
     const firm = state.firm;
@@ -4317,6 +4600,29 @@ dialog p { line-height: 1.55; text-wrap: pretty; }
       ui.goodId = button.dataset.id;
       sfxTap();
       paint();
+      return;
+    }
+    if (act === "rent-warehouse" || act === "pay-warehouse" || act === "cancel-warehouse") {
+      const result = act === "pay-warehouse" ? payWarehouse(state, state.cityId) : act === "cancel-warehouse" ? cancelWarehouse(state, state.cityId) : rentWarehouse(state, state.cityId, Number(button.dataset.tier || 0));
+      if (!result.ok) {
+        fail(result.reason);
+        return;
+      }
+      sfxCoin();
+      setState(result.state);
+      return;
+    }
+    if (act === "deposit" || act === "withdraw") {
+      const cityId = button.dataset.city;
+      const desk = button.dataset.desk || "";
+      const qty = Number(button.dataset.qty || 1);
+      const result = (act === "deposit" ? depositWarehouse : withdrawWarehouse)(state, cityId, button.dataset.id, qty, desk);
+      if (!result.ok) {
+        fail(result.reason);
+        return;
+      }
+      sfxTap();
+      setState(result.state);
       return;
     }
     if (act === "found-firm" || act === "upgrade-firm" || act === "open-branch") {
